@@ -4,11 +4,36 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs
 
 seen = {}  # nick -> (time, cosmetics)
-LOOK = r"(-1|[0-4]),(-1|[0-4]),(-1|[0-4]),[01],[0-9a-f]{6},(0|[5-9][0-9]|1[0-4][0-9]|150)"
+LEGACY_LOOK = (
+    r"(-1|[0-4]),(-1|[0-4]),(-1|[0-4]),[01],[0-9a-f]{6},"
+    r"(0|[5-9][0-9]|1[0-4][0-9]|150),(-1|0),(-1|[0-9]|1[0-5])"
+)
+EXTENDED_LOOK = LEGACY_LOOK + r",(-1|0),(-1|0),(-1|0),(-1|0),(-1|0)"
+MODEL_LOOK = EXTENDED_LOOK + r",(0|1|2)"
+LOOK = r"(?:" + LEGACY_LOOK + r"|" + EXTENDED_LOOK + r"|" + MODEL_LOOK + r")"
 codes = {}
 STORE = os.environ.get("STORE", "codes")
 ABC = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 os.makedirs(STORE, exist_ok=True)
+
+# permanent player numbers, bound to a hardware hash: "hwid uid nick" lines
+UID_FILE = os.path.join(STORE, "hwids.txt")
+OLD_FILE = os.path.join(STORE, "uids.txt")  # numbers given by nick before
+machines, nicks, old = {}, {}, {}
+uid_lock = threading.Lock()
+if os.path.isfile(OLD_FILE):
+    with open(OLD_FILE) as f:
+        for row in f:
+            name, _, value = row.strip().partition(" ")
+            if value.isdigit():
+                old[name] = int(value)
+if os.path.isfile(UID_FILE):
+    with open(UID_FILE) as f:
+        for row in f:
+            parts = row.split()
+            if len(parts) == 3 and parts[1].isdigit():
+                machines[parts[0]] = nicks_uid = int(parts[1])
+                nicks[parts[2]] = nicks_uid
 
 events = []  # (number, room, nick, emote, time)
 number = 0
@@ -44,7 +69,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def send_emote(self, size):
         global number
-        if not 0 < size <= 64:
+        if not 0 < size <= 256:
             return self.send_error(400)
         text = self.rfile.read(size).decode("ascii", "ignore")
         match = re.fullmatch(r"([A-Za-z0-9_]{3,16}) ([0-9]) ([0-9a-f]{16})", text)
@@ -62,6 +87,32 @@ class Handler(BaseHTTPRequestHandler):
                 del events[:-500]
                 changed.notify_all()
         self.reply("ok")
+
+    def give_uid(self, size):
+        if not 0 < size <= 128:
+            return self.send_error(400)
+        text = self.rfile.read(size).decode("ascii", "ignore")
+        match = re.fullmatch(r"([A-Za-z0-9_]{3,16}) ([0-9a-f]{64}) ([0-9]{1,5})", text)
+        if not match:
+            return self.send_error(400)
+        name, hwid, claim = match.group(1).lower(), match.group(2), int(match.group(3))
+        with uid_lock:
+            uid = machines.get(hwid)
+            if uid is None:
+                if len(machines) >= 20000:
+                    return self.send_error(503)
+                taken = set(machines.values())
+                # keep the number given by nick before, or the one the client remembers
+                uid = old.get(name) or claim
+                if not uid or uid in taken:
+                    uid = max(taken | set(old.values()), default=0) + 1
+                machines[hwid] = uid
+            elif nicks.get(name) == uid:
+                return self.reply(str(uid))
+            nicks[name] = uid
+            with open(UID_FILE, "a") as f:
+                f.write(f"{hwid} {uid} {name}\n")
+        self.reply(str(uid))
 
     def wait_emotes(self, query):
         # held open until somebody in the room dances, 25 seconds at most
@@ -86,6 +137,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         url = urlsplit(self.path)
+        if url.path == "/uid":
+            nick = parse_qs(url.query).get("nick", [""])[0].lower()
+            return self.reply(str(nicks.get(nick, 0)))
         if url.path == "/emotes":
             return self.wait_emotes(parse_qs(url.query))
         found = re.fullmatch(r"/c/([A-Z2-9]{8})", self.path)
@@ -106,11 +160,13 @@ class Handler(BaseHTTPRequestHandler):
             size = int(self.headers.get("Content-Length", 0))
         except ValueError:
             size = 0
+        if self.path == "/uid":
+            return self.give_uid(size)
         if self.path == "/c":
             return self.save_config(size)
         if self.path == "/emote":
             return self.send_emote(size)
-        if not 0 < size <= 64:
+        if not 0 < size <= 256:
             return self.send_error(400)
         # "nick" from old versions, "nick|cosmetics" from new ones
         text = self.rfile.read(size).decode("ascii", "ignore")
