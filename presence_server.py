@@ -56,6 +56,7 @@ PARTY_EXTRA = (
     (rf"A (sos|death|totem|armor) {NUMBER}( {NUMBER} {NUMBER} {NUMBER} [a-z0-9_.:/-]{{1,64}})?", 4),
     (rf"T [A-Za-z0-9_]{{3,16}} {NUMBER}", 1),
     (r"W [a-z0-9_.:-]{1,64}", 1),
+    (r"I (-|[0-9]{1,2}:[a-z0-9_]{1,64}:[0-9]{1,2}:[0-9]{1,3}:[01](;[0-9]{1,2}:[a-z0-9_]{1,64}:[0-9]{1,2}:[0-9]{1,3}:[01]){0,40})", 1),
 )
 PARTY_ORDER = r"(K|L) [A-Za-z0-9_]{3,16}|O [01]"
 leaders = {}  # code -> {"token", "closed", "banned"}
@@ -138,7 +139,7 @@ class Handler(BaseHTTPRequestHandler):
     def party(self, size):
         # "CODE token nick server [leave]", then an optional "P x y z dim" up to 16 "M x y z name"
         # and one "G x y z dim id" (a marker placed with the mouse wheel)
-        if not 0 < size <= 8192:
+        if not 0 < size <= 12288:
             return self.send_error(400)
         rows = self.rfile.read(size).decode("utf-8", "ignore").split("\n")
         head = re.fullmatch(
