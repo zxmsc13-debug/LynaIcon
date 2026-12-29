@@ -40,6 +40,17 @@ number = 0
 changed = threading.Condition()
 last_emote = {}
 
+# parties: code -> {token: (time, nick, server, lines)}; kept in memory only
+parties = {}
+party_lock = threading.Lock()
+PARTY_TTL = 12
+PARTY_SIZE = 8
+NUMBER = r"-?[0-9]{1,8}"
+PARTY_POS = rf"P {NUMBER} {NUMBER} {NUMBER} [a-z0-9_.:/-]{{1,64}}"
+PARTY_MARK = rf"M {NUMBER} {NUMBER} {NUMBER} [^\x00-\x1f\x7f§]{{1,32}}"
+PARTY_PING = rf"G {NUMBER} {NUMBER} {NUMBER} [a-z0-9_.:/-]{{1,64}} {NUMBER}"
+
+
 class Handler(BaseHTTPRequestHandler):
     timeout = 10
 
@@ -114,6 +125,49 @@ class Handler(BaseHTTPRequestHandler):
                 f.write(f"{hwid} {uid} {name}\n")
         self.reply(str(uid))
 
+    def party(self, size):
+        # "CODE token nick server [leave]", then an optional "P x y z dim" up to 16 "M x y z name"
+        # and one "G x y z dim id" (a marker placed with the mouse wheel)
+        if not 0 < size <= 4096:
+            return self.send_error(400)
+        rows = self.rfile.read(size).decode("utf-8", "ignore").split("\n")
+        head = re.fullmatch(
+            r"([A-Z2-9]{8}) ([0-9a-f]{32}) ([A-Za-z0-9_]{3,16}) ([0-9a-f]{16})( leave)?", rows[0])
+        body = rows[1:]
+        positions = [r for r in body if re.fullmatch(PARTY_POS, r)]
+        marks = [r for r in body if re.fullmatch(PARTY_MARK, r)]
+        pings = [r for r in body if re.fullmatch(PARTY_PING, r)]
+        if (not head or len(positions) > 1 or len(marks) > 16 or len(pings) > 1
+                or len(positions) + len(marks) + len(pings) != len(body)):
+            return self.send_error(400)
+        code, token, nick, server, leave = head.groups()
+        now = time.time()
+        with party_lock:
+            for key, members in list(parties.items()):
+                for t, m in list(members.items()):
+                    if now - m[0] > PARTY_TTL:
+                        del members[t]
+                if not members:
+                    del parties[key]
+            members = parties.get(code, {})
+            if leave:
+                members.pop(token, None)
+                return self.reply("ok")
+            # the same player after a restart replaces the old entry
+            for t, m in list(members.items()):
+                if t != token and m[1].lower() == nick.lower():
+                    del members[t]
+            if token not in members and (len(members) >= PARTY_SIZE or code not in parties and len(parties) >= 2000):
+                return self.reply("full")
+            members[token] = (now, nick, server, body)
+            parties[code] = members
+            lines = ["ok"]
+            for t, (_, other, where, rows) in members.items():
+                if t != token:
+                    lines.append(f"U {other} {where}")
+                    lines.extend(rows)
+        self.reply("\n".join(lines))
+
     def wait_emotes(self, query):
         # held open until somebody in the room dances, 25 seconds at most
         try:
@@ -166,6 +220,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.save_config(size)
         if self.path == "/emote":
             return self.send_emote(size)
+        if self.path == "/party":
+            return self.party(size)
         if not 0 < size <= 256:
             return self.send_error(400)
         # "nick" from old versions, "nick|cosmetics" from new ones
