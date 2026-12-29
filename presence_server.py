@@ -48,7 +48,17 @@ PARTY_SIZE = 8
 NUMBER = r"-?[0-9]{1,8}"
 PARTY_POS = rf"P {NUMBER} {NUMBER} {NUMBER} [a-z0-9_.:/-]{{1,64}}"
 PARTY_MARK = rf"M {NUMBER} {NUMBER} {NUMBER} [^\x00-\x1f\x7f§]{{1,32}}"
-PARTY_PING = rf"G {NUMBER} {NUMBER} {NUMBER} [a-z0-9_.:/-]{{1,64}} {NUMBER}"
+PARTY_PING = rf"G {NUMBER} {NUMBER} {NUMBER} [a-z0-9_.:/-]{{1,64}} {NUMBER}( [0-5])?"
+# extra rows: pattern and how many of each one request may carry
+PARTY_EXTRA = (
+    (rf"V {NUMBER} {NUMBER} {NUMBER} {NUMBER} {NUMBER} {NUMBER}", 1),
+    (rf"C {NUMBER} [^\x00-\x1f\x7f§]{{1,100}}", 3),
+    (rf"A (sos|death|totem|armor) {NUMBER}( {NUMBER} {NUMBER} {NUMBER} [a-z0-9_.:/-]{{1,64}})?", 4),
+    (rf"T [A-Za-z0-9_]{{3,16}} {NUMBER}", 1),
+    (r"W [a-z0-9_.:-]{1,64}", 1),
+)
+PARTY_ORDER = r"(K|L) [A-Za-z0-9_]{3,16}|O [01]"
+leaders = {}  # code -> {"token", "closed", "banned"}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -128,7 +138,7 @@ class Handler(BaseHTTPRequestHandler):
     def party(self, size):
         # "CODE token nick server [leave]", then an optional "P x y z dim" up to 16 "M x y z name"
         # and one "G x y z dim id" (a marker placed with the mouse wheel)
-        if not 0 < size <= 4096:
+        if not 0 < size <= 8192:
             return self.send_error(400)
         rows = self.rfile.read(size).decode("utf-8", "ignore").split("\n")
         head = re.fullmatch(
@@ -137,8 +147,15 @@ class Handler(BaseHTTPRequestHandler):
         positions = [r for r in body if re.fullmatch(PARTY_POS, r)]
         marks = [r for r in body if re.fullmatch(PARTY_MARK, r)]
         pings = [r for r in body if re.fullmatch(PARTY_PING, r)]
-        if (not head or len(positions) > 1 or len(marks) > 16 or len(pings) > 1
-                or len(positions) + len(marks) + len(pings) != len(body)):
+        orders = [r for r in body if re.fullmatch(PARTY_ORDER, r)]
+        extra = 0
+        for pattern, limit in PARTY_EXTRA:
+            found = sum(1 for r in body if re.fullmatch(pattern, r))
+            if found > limit:
+                return self.send_error(400)
+            extra += found
+        if (not head or len(orders) > 1 or len(positions) > 1 or len(marks) > 16 or len(pings) > 1
+                or len(positions) + len(marks) + len(pings) + len(orders) + extra != len(body)):
             return self.send_error(400)
         code, token, nick, server, leave = head.groups()
         now = time.time()
@@ -149,19 +166,45 @@ class Handler(BaseHTTPRequestHandler):
                         del members[t]
                 if not members:
                     del parties[key]
+            for key in list(leaders):
+                if key not in parties:
+                    del leaders[key]
             members = parties.get(code, {})
             if leave:
                 members.pop(token, None)
                 return self.reply("ok")
+            lead = leaders.get(code)
+            if lead and nick.lower() in lead["banned"]:
+                return self.reply("kicked")
             # the same player after a restart replaces the old entry
             for t, m in list(members.items()):
                 if t != token and m[1].lower() == nick.lower():
                     del members[t]
-            if token not in members and (len(members) >= PARTY_SIZE or code not in parties and len(parties) >= 2000):
-                return self.reply("full")
-            members[token] = (now, nick, server, body)
+                    if lead and lead["token"] == t:
+                        lead["token"] = token
+            if token not in members:
+                if lead and lead["closed"] and lead["token"] != token:
+                    return self.reply("closed")
+                if len(members) >= PARTY_SIZE or code not in parties and len(parties) >= 2000:
+                    return self.reply("full")
+            # orders are not passed on to the others
+            members[token] = (now, nick, server, [r for r in body if r not in orders])
             parties[code] = members
-            lines = ["ok"]
+            lead = leaders.setdefault(code, {"token": token, "closed": False, "banned": set()})
+            if lead["token"] not in members:
+                lead["token"] = next(iter(members))
+            if orders and lead["token"] == token:
+                what, _, value = orders[0].partition(" ")
+                if what == "O":
+                    lead["closed"] = value == "1"
+                for t, m in list(members.items()):
+                    if t != token and m[1].lower() == value.lower():
+                        if what == "L":
+                            lead["token"] = t
+                        elif what == "K":
+                            lead["banned"].add(value.lower())
+                            del members[t]
+            lines = ["ok", f"H {members[lead['token']][1]} {int(lead['closed'])}"]
             for t, (_, other, where, rows) in members.items():
                 if t != token:
                     lines.append(f"U {other} {where}")
